@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SSH Terminal</title>
+
+  <script>
+    window.Telegram = window.Telegram || { WebApp: { initData: '', ready: ()=>{}, expand: ()=>{}, onEvent: ()=>{} } };
+  </script>
+  <script src="https://telegram.org/js/telegram-web-app.js"
+          onerror="console.warn('telegram-web-app.js failed to load — using URL-hash fallback')">
+  </script>
+
+  <link rel="stylesheet" href="https://unpkg.com/xterm@5.3.0/css/xterm.css" />
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-deep:    #0d1117;
+      --bg-panel:   #161b22;
+      --bg-btn:     #21262d;
+      --bg-btn-act: #30363d;
+      --border:     #30363d;
+      --muted:      #8b949e;
+      --text:       #e6edf3;
+      --green:      #3fb950;
+      --red:        #f85149;
+      --yellow:     #d29922;
+      --blue:       #58a6ff;
+      --ctrl-bar-h: 44px;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-deep);
+      color: var(--text);
+      font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco,
+                   'Courier New', monospace;
+      overflow: hidden;
+    }
+
+    #app { display: flex; flex-direction: column; height: 100vh; }
+
+    /* ── Header ─────────────────────────────────────────────────────────── */
+    #header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+    }
+
+    .dots { display: flex; gap: 6px; }
+    .dot  { width: 12px; height: 12px; border-radius: 50%; }
+    .dot-red    { background: #ff5f57; }
+    .dot-yellow { background: #ffbd2e; }
+    .dot-green  { background: #28c840; }
+
+    #status-indicator { display: flex; align-items: center; gap: 7px; margin-left: auto; }
+
+    #status-led {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--yellow);
+      box-shadow: 0 0 7px var(--yellow);
+      transition: background .3s, box-shadow .3s;
+    }
+    #status-led.connected    { background: var(--green); box-shadow: 0 0 7px var(--green); }
+    #status-led.disconnected { background: var(--red);   box-shadow: 0 0 7px var(--red);   }
+    #status-led.connecting   { animation: blink 1s ease-in-out infinite; }
+
+    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.3} }
+
+    #status-text { font-size: 12px; color: var(--muted); }
+    #title-text  { font-size: 13px; color: var(--muted); letter-spacing: .04em; }
+
+    /* ── Terminal area ───────────────────────────────────────────────────── */
+    #terminal-wrap {
+      flex: 1;
+      padding: 6px;
+      overflow: hidden;
+      background: var(--bg-deep);
+      min-height: 0;   /* crucial: lets flex child shrink below its content height */
+    }
+
+    #terminal       { width: 100%; height: 100%; }
+    .xterm          { height: 100%; }
+    .xterm-viewport { background: transparent !important; }
+
+    /* ── Virtual control bar ─────────────────────────────────────────────── */
+    #ctrl-bar {
+      flex-shrink: 0;
+      height: var(--ctrl-bar-h);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 10px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      overflow-x: auto;
+      overflow-y: hidden;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;          /* Firefox */
+    }
+    #ctrl-bar::-webkit-scrollbar { display: none; }  /* Chrome/Safari */
+
+    .ctrl-btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 30px;
+      min-width: 42px;
+      padding: 0 10px;
+      background: var(--bg-btn);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: .02em;
+      cursor: pointer;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: background .12s, border-color .12s, transform .08s;
+      /* Prevent keyboard from opening on mobile tap */
+      -webkit-user-select: none;
+    }
+    .ctrl-btn:active {
+      background: var(--bg-btn-act);
+      border-color: var(--blue);
+      transform: scale(0.93);
+    }
+
+    /* Accent colours for dangerous keys */
+    .ctrl-btn.danger       { color: var(--red);    border-color: #3d1f1f; }
+    .ctrl-btn.danger:active{ background: #2d1414; border-color: var(--red); }
+
+    /* Thin divider between groups */
+    .ctrl-sep {
+      flex-shrink: 0;
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+
+    /* ── Connection overlay ──────────────────────────────────────────────── */
+    #overlay {
+      position: absolute; inset: 0;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      gap: 16px;
+      background: var(--bg-deep);
+      z-index: 10;
+      transition: opacity .4s;
+    }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+
+    .spinner {
+      width: 36px; height: 36px;
+      border: 3px solid var(--border);
+      border-top-color: var(--blue);
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #overlay-text { color: var(--muted); font-size: 14px; text-align: center; padding: 0 24px; }
+  </style>
+</head>
+
+<body>
+<div id="app">
+
+  <!-- Status bar -->
+  <div id="header">
+    <div class="dots">
+      <div class="dot dot-red"></div>
+      <div class="dot dot-yellow"></div>
+      <div class="dot dot-green"></div>
+    </div>
+    <span id="title-text">SSH Terminal</span>
+    <div id="status-indicator">
+      <div id="status-led" class="connecting"></div>
+      <span id="status-text">Authenticating…</span>
+    </div>
+  </div>
+
+  <!-- Terminal canvas -->
+  <div id="terminal-wrap">
+    <div id="terminal"></div>
+  </div>
+
+  <!-- Virtual control bar -->
+  <div id="ctrl-bar">
+    <!-- Editing / escape -->
+    <button class="ctrl-btn" data-seq="&#x1b;"   title="Escape">Esc</button>
+    <button class="ctrl-btn" data-seq="&#x09;"   title="Tab">Tab</button>
+
+    <div class="ctrl-sep"></div>
+
+    <!-- Control combos -->
+    <button class="ctrl-btn danger" data-seq="&#x03;" title="Ctrl+C  (SIGINT)">Ctrl+C</button>
+    <button class="ctrl-btn danger" data-seq="&#x04;" title="Ctrl+D  (EOF / logout)">Ctrl+D</button>
+
+    <div class="ctrl-sep"></div>
+
+    <!-- Arrow keys -->
+    <button class="ctrl-btn" data-seq="&#x1b;[A" title="Arrow Up">▲</button>
+    <button class="ctrl-btn" data-seq="&#x1b;[B" title="Arrow Down">▼</button>
+    <button class="ctrl-btn" data-seq="&#x1b;[D" title="Arrow Left">◀</button>
+    <button class="ctrl-btn" data-seq="&#x1b;[C" title="Arrow Right">▶</button>
+  </div>
+
+</div>
+
+<!-- Connection overlay -->
+<div id="overlay">
+  <div class="spinner"></div>
+  <div id="overlay-text">Opening secure terminal…</div>
+</div>
+
+<script src="https://unpkg.com/xterm@5.3.0/lib/xterm.js"></script>
+<script src="https://unpkg.com/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
+
+<script>
+'use strict';
+
+/* ── DOM refs ────────────────────────────────────────────────────────────── */
+const led         = document.getElementById('status-led');
+const statusText  = document.getElementById('status-text');
+const overlay     = document.getElementById('overlay');
+const overlayText = document.getElementById('overlay-text');
+
+function setStatus(label, state) {
+  statusText.textContent = label;
+  led.className = state;
+}
+
+function fatal(msg) {
+  setStatus('Error', 'disconnected');
+  overlayText.textContent = msg;
+  overlay.classList.remove('hidden');
+  throw new Error(msg);
+}
+
+/* ── Extract initData (official script ▸ URL-hash fallback) ─────────────── */
+let initData = '';
+
+if (
+  typeof Telegram !== 'undefined' &&
+  Telegram.WebApp &&
+  Telegram.WebApp.initData
+) {
+  initData = Telegram.WebApp.initData;
+} else {
+  // Telegram always appends #tgWebAppData=…&tgWebAppVersion=… to the URL
+  // at the native-app level — completely independent of the external script.
+  const hash = window.location.hash.substring(1);
+  const urlParams = new URLSearchParams(hash);
+  initData = urlParams.get('tgWebAppData') || '';
+}
+
+if (!initData) {
+  fatal('❌  Unable to get Telegram auth data.\n\nPlease open this page from the Telegram app.');
+}
+
+try { Telegram.WebApp.ready();  } catch (_) {}
+try { Telegram.WebApp.expand(); } catch (_) {}
+
+/* ── xterm.js ────────────────────────────────────────────────────────────── */
+const term = new Terminal({
+  cursorBlink: true,
+  cursorStyle: 'bar',
+  allowProposedApi: true,
+  theme: {
+    background:          '#0d1117',
+    foreground:          '#e6edf3',
+    cursor:              '#58a6ff',
+    cursorAccent:        '#0d1117',
+    selectionBackground: '#2d4b7a',
+    black:   '#484f58', red:     '#ff7b72',
+    green:   '#3fb950', yellow:  '#e3b341',
+    blue:    '#58a6ff', magenta: '#bc8cff',
+    cyan:    '#39c5cf', white:   '#b1bac4',
+    brightBlack:   '#6e7681', brightRed:     '#ffa198',
+    brightGreen:   '#56d364', brightYellow:  '#f0c86a',
+    brightBlue:    '#79c0ff', brightMagenta: '#d2a8ff',
+    brightCyan:    '#56d4dd', brightWhite:   '#f0f6fc',
+  },
+  fontFamily: "'SF Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco, monospace",
+  fontSize: 14,
+  lineHeight: 1.2,
+  scrollback: 10000,
+});
+
+const fitAddon = new FitAddon.FitAddon();
+term.loadAddon(fitAddon);
+term.open(document.getElementById('terminal'));
+fitAddon.fit();
+
+/* ── WebSocket ───────────────────────────────────────────────────────────── */
+const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const wsUrl   = `${wsProto}//${location.host}/ws/terminal`;
+let ws = null;
+
+function sendRaw(seq) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(seq);
+}
+
+function sendResize() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const dims = fitAddon.proposeDimensions();
+  if (dims && dims.cols > 0 && dims.rows > 0)
+    ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }));
+}
+
+function connect() {
+  setStatus('Connecting…', 'connecting');
+  ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'auth', initData }));
+    setStatus('Connected', 'connected');
+    overlay.classList.add('hidden');
+    term.focus();
+    sendResize();
+  };
+
+  ws.onmessage = event => term.write(event.data);
+
+  ws.onclose = event => {
+    const reason = event.reason || `code ${event.code}`;
+    setStatus(`Disconnected — ${reason}`, 'disconnected');
+    term.write(`\r\n\x1b[31m\r\n  [Connection closed: ${reason}]\x1b[0m\r\n`);
+    overlay.classList.remove('hidden');
+    overlayText.textContent = `Session ended (${reason})`;
+  };
+
+  ws.onerror = () => setStatus('Connection error', 'disconnected');
+}
+
+term.onData(data => sendRaw(data));
+
+/* ── Virtual control bar ─────────────────────────────────────────────────── *
+ *
+ * Each button carries its ANSI sequence in a data-seq attribute.
+ * We use pointerdown (not click) so the sequence fires immediately on touch
+ * without waiting for the 300 ms delay mobile browsers add before click.
+ * preventDefault() stops the touch from stealing focus from the terminal.
+ * ──────────────────────────────────────────────────────────────────────── */
+document.getElementById('ctrl-bar').addEventListener('pointerdown', e => {
+  const btn = e.target.closest('.ctrl-btn');
+  if (!btn) return;
+  e.preventDefault();          // don't blur terminal / don't open mobile keyboard
+  const seq = btn.dataset.seq;
+  if (seq) sendRaw(seq);
+});
+
+/* ── Resize handling ─────────────────────────────────────────────────────── *
+ *
+ * The ctrl-bar takes a fixed 44 px slice from the viewport.  We observe the
+ * terminal-wrap element (not the window) so FitAddon always measures the
+ * actual available space after the bar is accounted for.
+ * ──────────────────────────────────────────────────────────────────────── */
+const ro = new ResizeObserver(() => {
+  clearTimeout(ro._t);
+  ro._t = setTimeout(() => { fitAddon.fit(); sendResize(); }, 60);
+});
+ro.observe(document.getElementById('terminal-wrap'));
+
+try {
+  Telegram.WebApp.onEvent('viewportChanged', () => { fitAddon.fit(); sendResize(); });
+} catch (_) {}
+
+connect();
+</script>
+</body>
+</html>
